@@ -15,20 +15,30 @@ constexpr uint8_t ADDR_LCD_1    = 0x27;
 constexpr uint8_t ADDR_LCD_2    = 0x3F;
 
 // =========================================================================
-// 2. WI-FI E API (SITE DO MATHEUS)
+// 2. WI-FI E API
 // =========================================================================
-constexpr bool HABILITAR_WIFI      = true;
-constexpr bool HABILITAR_ENVIO_API = false; // Mude para true quando tiver a URL final
+#if __has_include("config.local.h")
+#include "config.local.h"
+#else
+constexpr bool HABILITAR_WIFI = false;
+constexpr bool HABILITAR_ENVIO_API = false;
+constexpr bool HABILITAR_TESTE_BANCADA = false;
+constexpr char WIFI_SSID[] = "";
+constexpr char WIFI_PASS[] = "";
+constexpr char API_BASE_URL[] = "";
+constexpr char API_TOKEN[] = "";
+constexpr char DEVICE_ID[] = "ESP32-PPG-PCB-01";
+#endif
 
-const char* const WIFI_SSID = "NOME_DA_REDE_WIFI";
-const char* const WIFI_PASS = "SENHA_DO_WIFI";
-const char* const API_URL   = "https://site-do-matheus.vercel.app/api/leituras";
-const char* const API_TOKEN = "SEU_TOKEN_AQUI"; // Opcional (header Authorization)
-const char* const DEVICE_ID = "ESP32-PPG-PCB-01";
-
-constexpr unsigned long INTERVALO_ENVIO_ATIVO_MS   = 1000;  // Envia a cada 1s com dedo
-constexpr unsigned long INTERVALO_HEARTBEAT_MS     = 30000; // Status a cada 30s sem dedo
+constexpr char FIRMWARE_VERSION[] = "glicsense-1.0.0";
+constexpr unsigned long INTERVALO_CONSULTA_MS = 2000;
+constexpr unsigned long INTERVALO_TELEMETRIA_MS = 3000;
 constexpr unsigned long INTERVALO_RECONEXAO_WIFI   = 15000;
+constexpr uint16_t TIMEOUT_HTTP_MS = 3000;
+constexpr uint32_t INTERVALO_DIAGNOSTICO_MS = 500;
+constexpr uint32_t INTERVALO_MAX_MS = 200;
+constexpr unsigned long LED_OFF_MS = 6;
+constexpr unsigned long LED_ON_MS = 7;
 
 // =========================================================================
 // 3. ECONOMIA DE ENERGIA E DETECCAO DE DEDO (MAX30105)

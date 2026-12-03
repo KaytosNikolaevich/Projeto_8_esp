@@ -1,12 +1,15 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
-#include <HTTPClient.h>
 #include <Adafruit_ADS1X15.h>
 #include "MAX30105.h"
 #include <LiquidCrystal_I2C.h>
-#include <ArduinoJson.h>
+#include <driver/gpio.h>
+#include <esp_timer.h>
 #include "config.h"
+#include "integracao.h"
+
+using glicsense::Phase;
 
 // =========================================================================
 // OBJETOS DE HARDWARE
@@ -32,36 +35,48 @@ struct StatusHardware {
   const char* lcdStatus    = "OFFLINE";
   const char* saudeGeral   = "FALHA";
 
-  int ultimoHttpCode = 0;
 };
 
 struct LeituraSensores {
   bool     dedoDetectado      = false;
   uint32_t irBruto            = 0;
   uint32_t redBruto           = 0;
-  float    irFiltrado         = 0.0f;
-  float    redFiltrado        = 0.0f;
+  float    irFiltrado         = NAN;
+  float    redFiltrado        = NAN;
 
-  float    mcpBaseV           = 0.0f;
-  float    mcpBaseFiltradoV   = 0.0f;
-  float    mcpJitterV         = 0.0f;
-  float    ledOnV             = 0.0f;
-  float    delta940Mv         = 0.0f;
-  float    delta940FiltradoMv = 0.0f;
+  float    mcpBaseV           = NAN;
+  float    mcpBaseFiltradoV   = NAN;
+  float    mcpJitterV         = NAN;
+  float    ledOnV             = NAN;
+  float    delta940Mv         = NAN;
+  float    delta940FiltradoMv = NAN;
 };
 
 StatusHardware hw;
 LeituraSensores dados;
 
 // Controle de estado e temporizadores (nao-bloqueantes)
-bool filtroIniciado       = false;
+bool filtroOpticoIniciado = false;
+bool filtroAnalogicoIniciado = false;
 bool modoTesteBancada     = false; // Comando 't' no Serial forca pulso 940nm sem dedo
+bool leituraMaxNova       = false;
+bool leituraAnalogicaNova = false;
+bool ledLido              = false;
+bool lcdPrecisaRedesenhar  = true;
 int  debounceEntradaDedo  = 0;
 int  debounceSaidaDedo    = 0;
 
-unsigned long ultimoEnvioMs       = 0;
-unsigned long ultimaTentativaWifi = 0;
-String        ultimaSaudeEnviada  = "";
+uint32_t ultimaTentativaWifi = 0;
+uint32_t ultimoMaxValido = 0;
+uint32_t ultimaMudancaLedMax = 0;
+bool maxEstabilizando = false;
+esp_timer_handle_t cortePulso = nullptr;
+portMUX_TYPE mutexPulso = portMUX_INITIALIZER_UNLOCKED;
+bool pulsoExpirou = false;
+
+// Limita a exposição a um bloqueio do I2C durante o pulso normal de 7 ms + conversão.
+constexpr uint32_t CORTE_PULSO_US = 10000;
+constexpr uint32_t TIMEOUT_CONVERSAO_US = 4000;
 
 // =========================================================================
 // UTILITARIOS: I2C E FILTROS DIGITAIS
@@ -91,6 +106,52 @@ float aplicarEMA(float anterior, float atual, float alpha) {
   return (alpha * atual) + ((1.0f - alpha) * anterior);
 }
 
+void reiniciarFiltros() {
+  filtroOpticoIniciado = false;
+  filtroAnalogicoIniciado = false;
+}
+
+void desligarPulsoPorTempo(void*) {
+  portENTER_CRITICAL(&mutexPulso);
+  gpio_set_level(static_cast<gpio_num_t>(PINO_MOSFET), 0);
+  pulsoExpirou = true;
+  portEXIT_CRITICAL(&mutexPulso);
+}
+
+bool iniciarPulso() {
+  portENTER_CRITICAL(&mutexPulso);
+  pulsoExpirou = false;
+  portEXIT_CRITICAL(&mutexPulso);
+  if (!cortePulso || esp_timer_start_once(cortePulso, CORTE_PULSO_US) != ESP_OK) return false;
+  portENTER_CRITICAL(&mutexPulso);
+  const bool permitido = !pulsoExpirou;
+  if (permitido) gpio_set_level(static_cast<gpio_num_t>(PINO_MOSFET), 1);
+  portEXIT_CRITICAL(&mutexPulso);
+  return permitido;
+}
+
+bool desligarPulso() {
+  portENTER_CRITICAL(&mutexPulso);
+  gpio_set_level(static_cast<gpio_num_t>(PINO_MOSFET), 0);
+  const bool expirou = pulsoExpirou;
+  portEXIT_CRITICAL(&mutexPulso);
+  if (cortePulso) esp_timer_stop(cortePulso);
+  return !expirou;
+}
+
+bool lerADS(float& valor, bool comPulso = false) {
+  ads.startADCReading(ADS1X15_REG_CONFIG_MUX_SINGLE_0, false);
+  const uint32_t inicio = micros();
+  bool pronto = false;
+  do {
+    pronto = ads.conversionComplete();
+  } while (!pronto && micros() - inicio < TIMEOUT_CONVERSAO_US);
+  const bool pulsoValido = !comPulso || desligarPulso();
+  if (!pronto || !pulsoValido) return false;
+  valor = ads.computeVolts(ads.getLastConversionResults());
+  return dispositivoI2CPresente(ADDR_ADS1115);
+}
+
 // =========================================================================
 // GERENCIAMENTO DE MODULOS (AUTO-CHECK + ECONOMIA DE ENERGIA)
 // =========================================================================
@@ -106,6 +167,23 @@ void configurarMaxAtivo() {
   maxSensor.setPulseAmplitudeGreen(0x00);
 }
 
+void aguardarNivelMax() {
+  maxSensor.clearFIFO();
+  while (maxSensor.available()) maxSensor.nextSample();
+  ultimaMudancaLedMax = millis();
+  maxEstabilizando = true;
+  leituraMaxNova = false;
+}
+
+void limparMax() {
+  dados.dedoDetectado = false;
+  dados.irBruto = dados.redBruto = 0;
+  dados.irFiltrado = dados.redFiltrado = NAN;
+  leituraMaxNova = false;
+  debounceEntradaDedo = debounceSaidaDedo = 0;
+  reiniciarFiltros();
+}
+
 void verificarConexaoModulos() {
   // 1. MAX30105
   if (!hw.maxOnline && dispositivoI2CPresente(ADDR_MAX30105)) {
@@ -113,11 +191,13 @@ void verificarConexaoModulos() {
       maxSensor.setup(MAX_LED_STANDBY, 4, 2, 100, 411, 4096);
       configurarMaxStandby();
       hw.maxOnline = true;
+      ultimoMaxValido = millis();
+      aguardarNivelMax();
       Serial.println(">>> [INIT] MAX30105 (0x57) conectado em modo STANDBY.");
     }
   } else if (hw.maxOnline && !dispositivoI2CPresente(ADDR_MAX30105)) {
     hw.maxOnline = false;
-    dados.dedoDetectado = false;
+    limparMax();
   }
 
   // 2. ADS1115
@@ -146,6 +226,7 @@ void verificarConexaoModulos() {
       lcd->init();
       lcd->backlight();
       hw.lcdOnline = true;
+      lcdPrecisaRedesenhar = true;
       Serial.printf(">>> [INIT] LCD conectado em 0x%02X.\n", enderecoLCD);
     }
   } else if (!dispositivoI2CPresente(enderecoLCD)) {
@@ -157,26 +238,51 @@ void verificarConexaoModulos() {
 // LEITURA + FILTRAGEM + DIAGNOSTICO DO MAX30105
 // =========================================================================
 void processarMAX30105() {
+  leituraMaxNova = false;
   if (!hw.maxOnline) {
     hw.maxStatus = "OFFLINE";
-    dados.dedoDetectado = false;
-    dados.irBruto = 0;
-    dados.redBruto = 0;
+    limparMax();
     return;
   }
 
-  dados.irBruto  = maxSensor.getIR();
-  dados.redBruto = maxSensor.getRed();
+  const uint32_t agora = millis();
+  if (maxEstabilizando) {
+    if (agora - ultimaMudancaLedMax < 80) return;
+    maxEstabilizando = false;
+  }
+  if (maxSensor.check() > 0) {
+    // No anel da SparkFun 1.1.x, nextSample leva tail ate head.
+    // O ultimo par fica nesse slot mesmo quando o contador da fila volta a zero.
+    while (maxSensor.available()) maxSensor.nextSample();
+    dados.irBruto  = maxSensor.getFIFOIR();
+    dados.redBruto = maxSensor.getFIFORed();
+    leituraMaxNova = true;
+  }
+  if (!leituraMaxNova) {
+    if (agora - ultimoMaxValido >= 1500) {
+      hw.maxStatus = "ERRO_SEM_AMOSTRA";
+      hw.maxOnline = false;
+      limparMax();
+    }
+    return;
+  }
+  ultimoMaxValido = agora;
 
   // Verifica leitura travada em zero (falha interna/barramento)
   if (dados.irBruto == 0 && dados.redBruto == 0) {
     hw.maxStatus = "ERRO_LEITURA_ZERO";
     hw.maxOnline = false;
-    dados.dedoDetectado = false;
+    limparMax();
     return;
   }
 
-  // Maquina de estados com histerese (so ativa leitura completa com dedo)
+  // Os limiares operam com amplitudes de LED diferentes.
+  if (dados.irBruto >= MAX_VALOR_SATURACAO || dados.redBruto >= MAX_VALOR_SATURACAO) {
+    hw.maxStatus = "ERRO_SATURADO";
+    dados.irFiltrado = dados.redFiltrado = NAN;
+    filtroOpticoIniciado = false;
+    return;
+  }
   if (!dados.dedoDetectado) {
     if (dados.irBruto >= MAX_IR_LIMIAR_ENTRADA) {
       debounceEntradaDedo++;
@@ -184,12 +290,12 @@ void processarMAX30105() {
         dados.dedoDetectado = true;
         debounceEntradaDedo = 0;
         debounceSaidaDedo   = 0;
-        filtroIniciado      = false;
+        reiniciarFiltros();
         configurarMaxAtivo();
-        delay(80); // Estabilizacao dos LEDs
-        dados.irBruto  = maxSensor.getIR();
-        dados.redBruto = maxSensor.getRed();
-        Serial.println(">>> [MAX30105] Dedo detectado! Iniciando coleta ativa.");
+        aguardarNivelMax();
+        hw.maxStatus = "ESTABILIZANDO_LED";
+        Serial.println(">>> [MAX30105] Dedo detectado.");
+        return;
       }
     } else {
       debounceEntradaDedo = 0;
@@ -201,6 +307,8 @@ void processarMAX30105() {
         dados.dedoDetectado = false;
         debounceSaidaDedo   = 0;
         configurarMaxStandby();
+        aguardarNivelMax();
+        reiniciarFiltros();
         digitalWrite(PINO_MOSFET, LOW);
         Serial.println(">>> [MAX30105] Dedo removido. Retornando ao STANDBY.");
       }
@@ -210,59 +318,82 @@ void processarMAX30105() {
   }
 
   // Avaliacao de integridade e filtro EMA
-  if (dados.irBruto >= MAX_VALOR_SATURACAO || dados.redBruto >= MAX_VALOR_SATURACAO) {
-    hw.maxStatus = "ERRO_SATURADO";
-  } else if (dados.dedoDetectado) {
+  if (dados.dedoDetectado) {
     hw.maxStatus = "OK_LENDO";
-    if (!filtroIniciado) {
+    if (!filtroOpticoIniciado) {
       dados.irFiltrado  = static_cast<float>(dados.irBruto);
       dados.redFiltrado = static_cast<float>(dados.redBruto);
+      filtroOpticoIniciado = true;
     } else {
       dados.irFiltrado  = aplicarEMA(dados.irFiltrado, static_cast<float>(dados.irBruto), EMA_ALPHA_OPTICO);
       dados.redFiltrado = aplicarEMA(dados.redFiltrado, static_cast<float>(dados.redBruto), EMA_ALPHA_OPTICO);
     }
   } else {
     hw.maxStatus = "STANDBY_SEM_DEDO";
-    dados.irFiltrado  = 0.0f;
-    dados.redFiltrado = 0.0f;
+    dados.irFiltrado  = NAN;
+    dados.redFiltrado = NAN;
   }
 }
 
 // =========================================================================
 // LEITURA + FILTRAGEM + DIAGNOSTICO DO ADS1115 / MCP6002 / BPW34 / MOSFET
 // =========================================================================
-void processarCanal940nm() {
+void limparADS(const char* status) {
+  hw.adsStatus    = status;
+  hw.mcpStatus    = "INDISPONIVEL";
+  hw.mosfetStatus = "INDISPONIVEL";
+  dados.mcpBaseV = dados.mcpBaseFiltradoV = dados.mcpJitterV = NAN;
+  dados.ledOnV = dados.delta940Mv = dados.delta940FiltradoMv = NAN;
+  leituraAnalogicaNova = ledLido = filtroAnalogicoIniciado = false;
+  desligarPulso();
+}
+
+void processarCanal940nm(bool dispararLed) {
+  leituraAnalogicaNova = false;
+  ledLido = false;
   if (!hw.adsOnline) {
-    hw.adsStatus    = "OFFLINE";
-    hw.mcpStatus    = "INDISPONIVEL";
-    hw.mosfetStatus = "INDISPONIVEL";
-    digitalWrite(PINO_MOSFET, LOW);
+    limparADS("OFFLINE");
     return;
   }
 
   hw.adsStatus = "OK";
-  bool dispararLed = (dados.dedoDetectado || modoTesteBancada);
 
   float amostrasOff[AMOSTRAS_MEDIANA];
   float amostrasOn[AMOSTRAS_MEDIANA];
   float amostrasDelta[AMOSTRAS_MEDIANA];
 
-  float minOff = 5.0f;
-  float maxOff = 0.0f;
+  float minOff = INFINITY;
+  float maxOff = -INFINITY;
 
   for (int i = 0; i < AMOSTRAS_MEDIANA; i++) {
     digitalWrite(PINO_MOSFET, LOW);
-    delay(6);
-    float off1 = ads.computeVolts(ads.readADC_SingleEnded(0));
+    delay(LED_OFF_MS);
+    float off1;
+    if (!lerADS(off1)) {
+      hw.adsOnline = false;
+      limparADS("ERRO_LEITURA");
+      return;
+    }
 
     if (dispararLed) {
-      digitalWrite(PINO_MOSFET, HIGH);
-      delay(7);
-      float on1 = ads.computeVolts(ads.readADC_SingleEnded(0));
-
-      digitalWrite(PINO_MOSFET, LOW);
-      delay(6);
-      float off2 = ads.computeVolts(ads.readADC_SingleEnded(0));
+      if (!iniciarPulso()) {
+        limparADS("ERRO_TEMPORIZADOR");
+        return;
+      }
+      delay(LED_ON_MS);
+      float on1;
+      if (!lerADS(on1, true)) {
+        hw.adsOnline = false;
+        limparADS("ERRO_PULSO_OU_CONVERSAO");
+        return;
+      }
+      delay(LED_OFF_MS);
+      float off2;
+      if (!lerADS(off2)) {
+        hw.adsOnline = false;
+        limparADS("ERRO_LEITURA");
+        return;
+      }
 
       float baseCiclo = (off1 + off2) * 0.5f;
       amostrasOff[i]   = baseCiclo;
@@ -288,13 +419,15 @@ void processarCanal940nm() {
   dados.ledOnV     = calcularMediana(amostrasOn, AMOSTRAS_MEDIANA);
   dados.delta940Mv = calcularMediana(amostrasDelta, AMOSTRAS_MEDIANA);
   dados.mcpJitterV = maxOff - minOff;
+  leituraAnalogicaNova = true;
+  ledLido = dispararLed;
 
-  // Filtro EMA sobre os valores limpos
-  if (!filtroIniciado) {
+  // Mantem o filtro do pulso separado das leituras de luz ambiente.
+  if (dispararLed && !filtroAnalogicoIniciado) {
     dados.mcpBaseFiltradoV   = dados.mcpBaseV;
     dados.delta940FiltradoMv = dados.delta940Mv;
-    if (dados.dedoDetectado) filtroIniciado = true;
-  } else {
+    filtroAnalogicoIniciado = true;
+  } else if (dispararLed) {
     dados.mcpBaseFiltradoV   = aplicarEMA(dados.mcpBaseFiltradoV, dados.mcpBaseV, EMA_ALPHA_TENSAO);
     dados.delta940FiltradoMv = aplicarEMA(dados.delta940FiltradoMv, dados.delta940Mv, EMA_ALPHA_OPTICO);
   }
@@ -332,6 +465,7 @@ void avaliarSaudeGeral() {
   bool falhaCritica =
       !hw.maxOnline ||
       !hw.adsOnline ||
+      strncmp(hw.adsStatus, "ERRO", 4) == 0 ||
       strncmp(hw.maxStatus, "ERRO", 4) == 0 ||
       strncmp(hw.mcpStatus, "ERRO", 4) == 0 ||
       strncmp(hw.mosfetStatus, "ERRO", 4) == 0;
@@ -364,69 +498,39 @@ void gerenciarWiFi() {
   }
 
   hw.wifiOnline = false;
-  if (millis() - ultimaTentativaWifi >= INTERVALO_RECONEXAO_WIFI) {
+  if (!glicsense::capture().quiet() && millis() - ultimaTentativaWifi >= INTERVALO_RECONEXAO_WIFI) {
     ultimaTentativaWifi = millis();
     Serial.println(">>> [WIFI] Tentando conectar...");
     WiFi.begin(WIFI_SSID, WIFI_PASS);
   }
 }
 
-void enviarParaServidor(bool forcarEnvio) {
-  if (!HABILITAR_ENVIO_API || !hw.wifiOnline) return;
+int ultimoRssi = 0;
 
-  unsigned long agora = millis();
-  unsigned long intervalo = dados.dedoDetectado ? INTERVALO_ENVIO_ATIVO_MS : INTERVALO_HEARTBEAT_MS;
-  bool mudouSaude = (ultimaSaudeEnviada != hw.saudeGeral);
-
-  if (!forcarEnvio && !mudouSaude && (agora - ultimoEnvioMs < intervalo)) {
-    return;
+glicsense::Snapshot snapshotAtual(uint32_t agora) {
+  glicsense::Signals sinais;
+  if (hw.maxOnline && !maxEstabilizando && strcmp(hw.maxStatus, "ERRO_SATURADO") != 0) {
+    sinais.ir = dados.irBruto;
+    if (dados.dedoDetectado) sinais.red = dados.redBruto;
+    sinais.irEma = dados.irFiltrado;
+    sinais.redEma = dados.redFiltrado;
   }
-
-  JsonDocument doc;
-  doc["device_id"]      = DEVICE_ID;
-  doc["uptime_ms"]      = agora;
-  doc["modo"]           = dados.dedoDetectado ? "ATIVO" : "STANDBY";
-  doc["dedo_detectado"] = dados.dedoDetectado;
-  doc["saude_geral"]    = hw.saudeGeral;
-
-  // Bloco de dados (brutos + filtrados)
-  JsonObject leituras = doc["dados"].to<JsonObject>();
-  leituras["max_ir_bruto"]      = dados.irBruto;
-  leituras["max_red_bruto"]     = dados.redBruto;
-  leituras["max_ir_filtrado"]   = round(dados.irFiltrado * 10.0f) / 10.0f;
-  leituras["max_red_filtrado"]  = round(dados.redFiltrado * 10.0f) / 10.0f;
-  leituras["mcp_base_v"]        = round(dados.mcpBaseFiltradoV * 1000.0f) / 1000.0f;
-  leituras["mcp_jitter_mv"]     = round(dados.mcpJitterV * 10000.0f) / 10.0f;
-  leituras["led940_on_v"]       = round(dados.ledOnV * 1000.0f) / 1000.0f;
-  leituras["led940_delta_mv"]   = round(dados.delta940FiltradoMv * 10.0f) / 10.0f;
-
-  // Bloco de status de cada componente da PCB
-  JsonObject diag = doc["diagnostico"].to<JsonObject>();
-  diag["max30105"]    = hw.maxStatus;
-  diag["ads1115"]     = hw.adsStatus;
-  diag["mcp6002_bpw"] = hw.mcpStatus;
-  diag["mosfet_940"]  = hw.mosfetStatus;
-  diag["lcd"]         = hw.lcdStatus;
-  diag["wifi_rssi"]   = WiFi.RSSI();
-
-  String payload;
-  serializeJson(doc, payload);
-
-  HTTPClient http;
-  http.setTimeout(3000);
-  http.begin(API_URL);
-  http.addHeader("Content-Type", "application/json");
-  if (strlen(API_TOKEN) > 0) {
-    http.addHeader("Authorization", String("Bearer ") + API_TOKEN);
+  if (hw.adsOnline) {
+    sinais.baseV = ledLido ? dados.mcpBaseFiltradoV : dados.mcpBaseV;
+    sinais.jitterMv = dados.mcpJitterV * 1000.0f;
+    if (ledLido) {
+      sinais.onV = dados.ledOnV;
+      sinais.deltaMv = dados.delta940FiltradoMv;
+    }
   }
+  return { sinais, hw.maxStatus, hw.adsStatus, hw.mcpStatus, hw.mosfetStatus, hw.lcdStatus,
+    hw.saudeGeral, dados.dedoDetectado, hw.wifiOnline, modoTesteBancada, ultimoRssi, agora };
+}
 
-  hw.ultimoHttpCode = http.POST(payload);
-  http.end();
-
-  ultimoEnvioMs      = agora;
-  ultimaSaudeEnviada = hw.saudeGeral;
-
-  Serial.printf(">>> [API] POST enviado | HTTP %d | %s\n", hw.ultimoHttpCode, payload.c_str());
+glicsense::FingerReading estadoDedo() {
+  const bool sensores = hw.maxOnline && hw.adsOnline && cortePulso && strncmp(hw.adsStatus, "ERRO", 4) != 0;
+  const bool presencaRecente = leituraMaxNova && (!dados.dedoDetectado || dados.irBruto >= MAX_IR_LIMIAR_SAIDA);
+  return { dados.dedoDetectado, sensores, sensores && strcmp(hw.saudeGeral, "FALHA") == 0, presencaRecente };
 }
 
 // =========================================================================
@@ -438,25 +542,36 @@ void atualizarLCD() {
   char linha0[17];
   char linha1[17];
 
-  if (strcmp(hw.saudeGeral, "FALHA") == 0) {
+  if (glicsense::integrationEnabled() && !modoTesteBancada) {
+    glicsense::formatCollectionDisplay(millis(), snapshotAtual(millis()), linha0, linha1);
+  } else if (strcmp(hw.saudeGeral, "FALHA") == 0) {
     snprintf(linha0, sizeof(linha0), "FALHA HARDWARE! ");
     if (!hw.maxOnline)                        snprintf(linha1, sizeof(linha1), "MAX30105 OFFLINE");
     else if (!hw.adsOnline)                   snprintf(linha1, sizeof(linha1), "ADS1115 OFFLINE ");
     else if (strncmp(hw.mcpStatus, "ERRO", 4) == 0)
                                               snprintf(linha1, sizeof(linha1), "MCP:%-12.12s", hw.mcpStatus + 5);
     else                                      snprintf(linha1, sizeof(linha1), "940:%-12.12s", hw.mosfetStatus + 5);
-  } else if (dados.dedoDetectado) {
-    snprintf(linha0, sizeof(linha0), "IR:%-7lu W:%s", (unsigned long)dados.irFiltrado, hw.wifiOnline ? "OK" : "--");
-    snprintf(linha1, sizeof(linha1), "B:%.2fV d:%+.0fmV", dados.mcpBaseFiltradoV, dados.delta940FiltradoMv);
+  } else if (dados.dedoDetectado || modoTesteBancada) {
+    snprintf(linha0, sizeof(linha0), "IR:%-7lu W:%s", (unsigned long)dados.irBruto, hw.wifiOnline ? "OK" : "--");
+    if (ledLido) snprintf(linha1, sizeof(linha1), "B:%.2fV d:%+.0fmV", dados.mcpBaseFiltradoV, dados.delta940FiltradoMv);
+    else snprintf(linha1, sizeof(linha1), "B:%.2fV LED OFF", dados.mcpBaseV);
   } else {
     snprintf(linha0, sizeof(linha0), "COLOQUE O DEDO  ");
-    snprintf(linha1, sizeof(linha1), "B:%.2fV  W:%s   ", dados.mcpBaseFiltradoV, hw.wifiOnline ? "OK" : "--");
+    snprintf(linha1, sizeof(linha1), "B:%.2fV  W:%s", dados.mcpBaseV, hw.wifiOnline ? "OK" : "--");
   }
 
-  lcd->setCursor(0, 0);
-  lcd->print(linha0);
-  lcd->setCursor(0, 1);
-  lcd->print(linha1);
+  static char anteriores[2][17] = {};
+  const char* linhas[] = { linha0, linha1 };
+  for (uint8_t linha = 0; linha < 2; ++linha) {
+    char preenchida[17];
+    snprintf(preenchida, sizeof(preenchida), "%-16.16s", linhas[linha]);
+    if (lcdPrecisaRedesenhar || strcmp(anteriores[linha], preenchida) != 0) {
+      lcd->setCursor(0, linha);
+      lcd->print(preenchida);
+      memcpy(anteriores[linha], preenchida, sizeof(preenchida));
+    }
+  }
+  lcdPrecisaRedesenhar = false;
 }
 
 void imprimirPainelSerial() {
@@ -477,7 +592,12 @@ void lerComandosSerial() {
   while (Serial.available() > 0) {
     char cmd = Serial.read();
     if (cmd == 't' || cmd == 'T') {
+      if (!HABILITAR_TESTE_BANCADA || glicsense::capture().phase() != Phase::Idle || glicsense::networkBusy()) {
+        Serial.println(">>> [CMD] Bancada indisponivel com esta configuracao ou tentativa.");
+        continue;
+      }
       modoTesteBancada = !modoTesteBancada;
+      reiniciarFiltros();
       Serial.printf(">>> [CMD] Teste de bancada (pulso 940nm sem dedo): %s\n",
                     modoTesteBancada ? "ATIVADO" : "DESATIVADO");
     }
@@ -488,11 +608,16 @@ void lerComandosSerial() {
 // SETUP E LOOP PRINCIPAL
 // =========================================================================
 void setup() {
-  Serial.begin(115200);
-  delay(800);
-
   pinMode(PINO_MOSFET, OUTPUT);
   digitalWrite(PINO_MOSFET, LOW);
+  Serial.begin(115200);
+  esp_timer_create_args_t args{};
+  args.callback = desligarPulsoPorTempo;
+  args.name = "corte_led940";
+  if (esp_timer_create(&args, &cortePulso) != ESP_OK) {
+    cortePulso = nullptr;
+    Serial.println(">>> [LED] Temporizador indisponivel. Pulso desabilitado.");
+  }
 
   Wire.begin(PINO_SDA, PINO_SCL);
   Wire.setClock(100000);
@@ -503,26 +628,77 @@ void setup() {
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     ultimaTentativaWifi = millis();
   }
+  glicsense::startIntegration();
 
   Serial.println("\n======================================================================");
   Serial.println("  SISTEMA PPG PCB - DIAGNOSTICO, FILTRAGEM E TELEMETRIA WI-FI");
+  Serial.printf("  Firmware: %s\n", FIRMWARE_VERSION);
   Serial.println("  Comando Serial: [t] Liga/Desliga teste do LED 940nm sem dedo");
   Serial.println("======================================================================");
 }
 
 void loop() {
+  static uint32_t ultimoMax = 0;
+  static uint32_t ultimoAnalogico = 0;
+  static uint32_t ultimoPulso = 0;
+  static uint32_t ultimoPainel = 0;
+  static uint32_t ultimoLCD = 0;
+  static bool jaPulsou = false;
+  static bool primeiraLeitura = true;
+  static Phase faseAnterior = Phase::Idle;
+
   lerComandosSerial();
-  gerenciarWiFi();
-  verificarConexaoModulos();
-
-  processarMAX30105();
-  processarCanal940nm();
+  uint32_t agora = millis();
+  const auto& coleta = glicsense::capture();
+  if (coleta.phase() == Phase::WaitingFinger && faseAnterior != Phase::WaitingFinger) reiniciarFiltros();
+  faseAnterior = coleta.phase();
+  const bool podeUsarCadencia = !jaPulsou || agora - ultimoPulso >= INTERVALO_DIAGNOSTICO_MS;
+  const bool precisaMax = coleta.sampleDue(agora) && podeUsarCadencia;
+  if (primeiraLeitura || precisaMax || agora - ultimoMax >= INTERVALO_MAX_MS) {
+    ultimoMax = agora;
+    gerenciarWiFi();
+    if (hw.wifiOnline) ultimoRssi = WiFi.RSSI();
+    verificarConexaoModulos();
+    processarMAX30105();
+    if (!hw.adsOnline) limparADS("OFFLINE");
+  }
   avaliarSaudeGeral();
+  agora = millis();
+  glicsense::observeCapture(agora, estadoDedo(), snapshotAtual(agora));
 
-  atualizarLCD();
-  imprimirPainelSerial();
-  enviarParaServidor(false);
+  const bool coletando = coleta.phase() == Phase::Collecting && coleta.quiet();
+  const bool amostraDeColeta = coleta.sampleDue(agora) && podeUsarCadencia;
+  const bool diagnostico = !coletando && (primeiraLeitura || agora - ultimoAnalogico >= INTERVALO_DIAGNOSTICO_MS);
+  if (amostraDeColeta || diagnostico) {
+    ultimoAnalogico = agora;
+    const bool dedoAtivo = dados.dedoDetectado && leituraMaxNova && dados.irBruto >= MAX_IR_LIMIAR_SAIDA;
+    const bool pulso = hw.maxOnline && hw.adsOnline && cortePulso && !glicsense::networkBusy() &&
+      strcmp(hw.saudeGeral, "FALHA") != 0 && podeUsarCadencia &&
+      (modoTesteBancada || (coleta.quiet() && dedoAtivo));
+    if (pulso) {
+      jaPulsou = true;
+      ultimoPulso = agora;
+    }
+    processarCanal940nm(pulso);
+    avaliarSaudeGeral();
+    const auto snapshot = snapshotAtual(millis());
+    if (amostraDeColeta) {
+      const bool valida = dedoAtivo && leituraAnalogicaNova && ledLido && strcmp(hw.saudeGeral, "FALHA") != 0;
+      glicsense::storeSample(agora, snapshot, valida);
+    }
+    glicsense::observeCapture(millis(), estadoDedo(), snapshot);
+  }
+  primeiraLeitura = false;
 
-  // Intervalo menor coletando dedo; mais lento em standby p/ economizar energia
-  delay(dados.dedoDetectado ? 200 : 500);
+  agora = millis();
+  if (agora - ultimoLCD >= 200) {
+    ultimoLCD = agora;
+    atualizarLCD();
+  }
+  if (agora - ultimoPainel >= 1000) {
+    ultimoPainel = agora;
+    imprimirPainelSerial();
+  }
+  glicsense::serviceIntegration(agora, snapshotAtual(agora));
+  delay(1);
 }
