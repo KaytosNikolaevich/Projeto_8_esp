@@ -6,3 +6,14 @@
 node_modules/
 data/
 npm-debug.log*
+/include/config.local.h
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.bundle
+GlicSense-backup*/

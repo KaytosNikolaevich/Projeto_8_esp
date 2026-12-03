@@ -6,7 +6,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "simulate": "node scripts/simulate.js"
   },
   "engines": {
     "node": ">=20"
