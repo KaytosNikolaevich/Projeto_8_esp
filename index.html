@@ -6,9 +6,6 @@
     <meta name="theme-color" content="#f5f7f4">
     <meta name="description" content="Registro local de sessões e medições do projeto GlicSense.">
     <title>GlicSense — coleta de dados</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/styles.css">
     <script src="/app.js" defer></script>
   </head>
@@ -23,6 +20,7 @@
         <a class="nav-link active" href="#overview"><span class="nav-icon">◫</span>Visão geral</a>
         <a class="nav-link" href="#session-form"><span class="nav-icon">＋</span>Nova sessão</a>
         <a class="nav-link" href="#session-list"><span class="nav-icon">▤</span>Coletas recentes</a>
+        <a class="nav-link" href="#measurement-history"><span class="nav-icon">⌁</span>Medições</a>
         <div class="sidebar-note">
           <span class="note-icon">⌁</span>
           <strong>Coleta responsável</strong>
@@ -37,6 +35,16 @@
           <div class="topbar-meta"><span class="live-dot"></span><span>Ambiente de validação</span><span class="avatar">GS</span></div>
         </header>
 
+        <form class="panel operator-panel hidden" id="operator-form">
+          <label class="field" for="operator-token">Credencial do operador</label>
+          <div class="operator-input">
+            <input id="operator-token" type="password" autocomplete="off" required>
+            <button class="button button-primary" type="submit">Acessar dados</button>
+          </div>
+          <p id="operator-message" role="status"></p>
+        </form>
+        <p id="simulation-banner" class="simulation-banner hidden">Ambiente de simulação · dados sintéticos</p>
+
         <section class="intro-row">
           <div><h2>Olá, equipe <span class="wave">✳</span></h2><p>Registre cada coleta e mantenha as medições organizadas por participante.</p></div>
           <a class="button button-primary" href="#session-form"><span>＋</span> Iniciar sessão</a>
@@ -45,7 +53,7 @@
         <section class="stats-grid" aria-label="Resumo das coletas">
           <article class="stat-card"><div class="stat-top"><span>Sessões registradas</span><span class="stat-icon mint">▤</span></div><strong id="stat-sessions">—</strong><small>Total no banco local</small></article>
           <article class="stat-card"><div class="stat-top"><span>Participantes</span><span class="stat-icon lavender">♙</span></div><strong id="stat-participants">—</strong><small>Identificados por código</small></article>
-          <article class="stat-card"><div class="stat-top"><span>Medições coletadas</span><span class="stat-icon peach">⌁</span></div><strong id="stat-measurements">—</strong><small>Referência + sinais do sensor</small></article>
+          <article class="stat-card"><div class="stat-top"><span>Medições registradas</span><span class="stat-icon peach">⌁</span></div><strong id="stat-measurements">—</strong><small>Referências e coletas da equipe</small></article>
           <article class="stat-card highlight-card"><div class="highlight-decoration">⌁</div><span class="card-overline">QUALIDADE DO DATASET</span><strong>Dados organizados,<br>pesquisa mais consistente.</strong><small>Brutos e pré-processados, lado a lado.</small></article>
         </section>
 
@@ -64,31 +72,42 @@
           </article>
 
           <aside class="panel protocol-panel">
-            <span class="section-kicker">PROTOCOLO DE MEDIÇÃO</span><h2>Uma coleta de cada vez</h2><p>Para cada leitura, registre a referência e os sinais recebidos da garra ergonômica.</p>
-            <div class="protocol-list"><div><span class="protocol-number">01</span><span><strong>Identifique</strong><small>Informe o código do participante.</small></span></div><div><span class="protocol-number">02</span><span><strong>Referência</strong><small>Registre o valor de glicemia de referência.</small></span></div><div><span class="protocol-number">03</span><span><strong>Sinais do ESP32</strong><small>Adicione os dados ópticos, temperatura e força.</small></span></div></div>
-            <div class="protocol-foot"><span class="sensor-symbol">⌁</span><span>Valores são armazenados como <b>dados brutos</b> e em formato <b>numérico padronizado</b>.</span></div>
+            <span class="section-kicker">PROTOCOLO DE MEDIÇÃO</span><h2>Uma coleta de cada vez</h2>
+            <div class="protocol-list"><div><span class="protocol-number">01</span><span><strong>Identifique</strong><small>Informe o código do participante.</small></span></div><div><span class="protocol-number">02</span><span><strong>Referência</strong><small>Registre a glicemia medida no glicosímetro.</small></span></div><div><span class="protocol-number">03</span><span><strong>Coleta óptica</strong><small>Selecione o ESP32 e siga as instruções do LCD.</small></span></div></div>
           </aside>
         </section>
 
-        <section class="panel active-session-panel hidden" id="active-session-panel" aria-live="polite">
+        <section class="panel active-session-panel hidden" id="active-session-panel">
           <div class="panel-heading"><div><span class="section-kicker">SESSÃO EM ANDAMENTO</span><h2 id="active-session-title">Sessão</h2><p id="active-session-subtitle"></p></div><button class="button button-secondary" id="close-session-button" type="button">Encerrar sessão</button></div>
           <form id="measurement-form">
             <div class="form-grid measurement-grid">
-              <label class="field">Medição da glicose <span class="required">*</span><div class="input-unit"><input name="referenceMgDl" type="number" min="20" max="600" step="0.1" placeholder="95" required><span>mg/dL</span></div></label>
+              <label class="field">Glicemia de referência <span class="required">*</span><div class="input-unit"><input name="referenceMgDl" type="number" min="20" max="600" step="any" placeholder="95" required><span>mg/dL</span></div></label>
+              <label class="field">Dispositivo<select id="measurement-device" name="device_id"><option value="">Somente referência manual</option></select></label>
             </div>
-            <div class="form-actions"><span class="privacy-hint"><span>i</span> Cada envio cria uma medição vinculada à sessão ativa.</span><button class="button button-primary" type="submit">Salvar medição <span>→</span></button></div>
+            <div class="form-actions"><span class="privacy-hint" id="measurement-hint">A leitura óptica é vinculada à mesma medição.</span><button class="button button-primary" id="save-measurement" type="submit">Salvar medição <span>→</span></button></div>
           </form>
           <div id="measurement-list" class="measurement-list"></div>
+        </section>
+
+        <section class="panel device-panel" id="device-panel">
+          <div class="panel-heading"><div><h2>Diagnóstico do circuito</h2><p id="device-status">Aguardando telemetria do ESP32.</p></div><span id="device-badge" class="status status-closed">Indisponível</span></div>
+          <dl id="device-components" class="component-grid"></dl>
         </section>
 
         <section class="panel recent-panel" id="session-list">
           <div class="panel-heading recent-heading"><div><span class="section-kicker">ACOMPANHAMENTO</span><h2>Sessões recentes</h2><p>Histórico de coletas salvas neste dispositivo.</p></div><span id="session-count-label" class="count-pill">0 sessões</span></div>
           <div class="table-wrap"><table><thead><tr><th>PARTICIPANTE</th><th>DATA E HORA</th><th>MEDIÇÕES</th><th>STATUS</th><th></th></tr></thead><tbody id="sessions-table-body"><tr><td colspan="5" class="table-loading">Carregando sessões...</td></tr></tbody></table></div>
         </section>
+        <section class="panel recent-panel history-panel" id="measurement-history">
+          <div class="panel-heading recent-heading"><div><h2>Histórico de medições</h2><p>Medianas da tentativa aceita. O símbolo — indica valor indisponível.</p></div><button id="summary-export" class="button button-secondary" type="button" disabled>Exportar CSV</button></div>
+          <div class="table-wrap" tabindex="0" aria-label="Histórico de medições com rolagem horizontal">
+            <table><thead><tr id="history-head"></tr></thead><tbody id="history-body"></tbody></table>
+          </div>
+        </section>
         <footer class="page-footer"><span>GlicSense <span>·</span> Ferramenta de apoio à pesquisa</span><span>As leituras não substituem avaliação clínica.</span></footer>
       </main>
     </div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
-    <dialog id="session-dialog" class="session-dialog"><button class="dialog-close" type="button" aria-label="Fechar">×</button><div id="dialog-content"></div></dialog>
+    <dialog id="session-dialog" class="session-dialog" aria-labelledby="dialog-title"><button class="dialog-close" type="button" aria-label="Fechar">×</button><div id="dialog-content"></div></dialog>
   </body>
 </html>
