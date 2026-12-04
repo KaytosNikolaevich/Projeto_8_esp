@@ -95,7 +95,7 @@ function doPost(e) {
   let request;
   try {
     const text = e?.postData?.contents;
-    if (!text || text.length > 65_536) return result({ ok: false, code: "INVALID" });
+    if (!text || text.length > 65536) return result({ ok: false, code: "INVALID" });
     request = JSON.parse(text);
   } catch {
     return result({ ok: false, code: "INVALID" });
