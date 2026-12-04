@@ -6,6 +6,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "start:sync": "node --env-file=.env server.js",
     "test": "node --test",
     "simulate": "node scripts/simulate.js"
   },

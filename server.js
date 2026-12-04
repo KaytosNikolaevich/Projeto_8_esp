@@ -8,6 +8,8 @@ const {
   BODY_LIMITS, HttpError, check, textField, parseClaim, parseTelemetry, parseStatus, parseBatch, parseResult,
 } = require("./lib/collection-contract");
 const { loadConfig, authorize, json, readBody, exportMeasurements, exportSamples } = require("./lib/http");
+const { sheetSettings, createSheetTransport } = require("./lib/sheet-transport");
+const { createSheetSync } = require("./lib/sheet-sync");
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "127.0.0.1";
@@ -26,6 +28,18 @@ database.pragma("foreign_keys = ON");
 migrate(database, { allowLegacy: process.env.GLICSENSE_ALLOW_MIGRATION === "1", source: config.source });
 database.pragma("journal_mode = WAL");
 const collections = createCollectionStore(database, config);
+const sheets = sheetSettings(process.env, config);
+let sheetSync;
+if (sheets.endpoint) {
+  let state;
+  try {
+    state = new Database(path.join(DATA_DIRECTORY, "glicsense-sync.sqlite"));
+    sheetSync = createSheetSync({ database, state, endpoint: sheets.endpoint, remote: createSheetTransport(sheets) });
+  } catch {
+    state?.close();
+    sheets.error = "Confira o armazenamento local e o destino configurado para a planilha.";
+  }
+}
 
 const statements = {
   findPatient: database.prepare("SELECT id, participant_code, age_range, sex FROM patients WHERE participant_code = ?"),
@@ -189,6 +203,11 @@ async function handleOperator(request, response, url) {
   collections.expire();
 
   if (method === "GET" && pathname === "/api/summary") return json(response, 200, statements.counts.get());
+  if (method === "GET" && pathname === "/api/shared-history") {
+    return json(response, 200, sheetSync?.view() ?? {
+      configured: sheets.configured, enabled: false, error: sheets.error ?? null, records: [],
+    });
+  }
   if (method === "GET" && pathname === "/api/sessions") return json(response, 200, statements.listSessions.all());
   if (method === "POST" && pathname === "/api/sessions") {
     const body = await readBody(request);
@@ -281,10 +300,12 @@ const server = http.createServer((request, response) => {
 server.listen(PORT, HOST, () => {
   const address = HOST.includes(":") ? `[${HOST}]` : HOST;
   console.log(`GlicSense disponível em http://${address}:${server.address().port}`);
+  sheetSync?.start();
 });
 
 function shutdown() {
-  server.close(() => {
+  server.close(async () => {
+    await sheetSync?.close();
     database.close();
     process.exit(0);
   });

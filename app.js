@@ -233,12 +233,15 @@ async function refreshDashboard() {
   const updates = await Promise.all([
     api.request("/summary"), api.request("/sessions"), api.request("/measurements"), api.request("/devices"),
     sessionId && api.request(`/sessions/${sessionId}`), sessionId && api.request(`/sessions/${sessionId}/measurements`),
+    api.request("/shared-history").catch((error) => error.status === 404
+      ? { configured: false }
+      : { configured: true, records: [], error: "Histórico compartilhado temporariamente indisponível." }),
   ]).catch((error) => {
     if (sequence === refreshSequence) throw error;
     return null;
   });
   if (!updates || sequence !== refreshSequence) return;
-  const [summary, sessions, history, deviceState, session, rows] = updates;
+  const [summary, sessions, history, deviceState, session, rows, shared] = updates;
   $("#stat-sessions").textContent = summary.sessions;
   $("#stat-participants").textContent = summary.participants;
   $("#stat-measurements").textContent = summary.measurements;
@@ -246,6 +249,7 @@ async function refreshDashboard() {
   renderSessions(sessions, summary.sessions);
   renderHistory(history);
   renderDevice(deviceState);
+  renderSharedHistory(shared);
   if (session && session.id === activeSession?.id) setActiveSession(session, rows);
 }
 
@@ -254,6 +258,30 @@ function grid(headers, rows) {
     <table><thead><tr>${headers.map((title) => `<th scope="col">${escapeHtml(title)}</th>`).join("")}</tr></thead>
     <tbody>${rows.map((cells) => `<tr>${cells.map((cell) => `<td>${escapeHtml(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table>
   </div>`;
+}
+
+function renderSharedHistory(state) {
+  $("#shared-history").classList.toggle("hidden", !state.configured);
+  if (!state.configured) return;
+  const message = state.error || (state.last_pull
+    ? `Última atualização ${formatDate(state.last_pull)}`
+    : "Carregando o histórico da planilha.");
+  const pending = state.pending ? ` · ${state.pending} pendente(s) de envio` : "";
+  $("#shared-sync-message").textContent = message + pending;
+  const link = $("#shared-sheet-link");
+  link.classList.toggle("hidden", !state.spreadsheet_url);
+  if (state.spreadsheet_url) link.href = state.spreadsheet_url;
+  const rows = state.records.map((record) => [
+    record.tipo === "SESSAO" ? "Sessão" : "Medição",
+    record.codigo_participante,
+    record.pc,
+    formatDate(record.criado_utc),
+    numeric(record.referencia_mg_dl),
+    ({ ABERTA: "Aberta", ENCERRADA: "Encerrada" })[record.estado] ?? STATUS[record.estado] ?? record.estado,
+  ]);
+  setHtml($("#shared-history-rows"), rows.length
+    ? grid(["Tipo", "Participante", "PC", "Data", "Referência (mg/dL)", "Estado"], rows)
+    : "<p class=\"table-loading\">Nenhum registro compartilhado disponível.</p>");
 }
 
 function detailsMarkup(row) {

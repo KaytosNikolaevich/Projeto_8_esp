@@ -32,6 +32,12 @@ As duas credenciais são obrigatórias fora do loopback. Gere valores distintos 
 
 O simulador inicia um servidor próprio no loopback, em porta dinâmica, e usa SQLite temporário marcado como sintético. O cenário passa pela reserva, telemetria, lotes, gravação do resultado, repetição da confirmação e exportação. Ele encerra o servidor sintético ao terminar.
 
+## Histórico compartilhado no Google Sheets
+
+Cada PC executa o GlicSense localmente a partir deste repositório. Depois que a equipe configura a mesma planilha em cada instalação, `npm.cmd run start:sync` abre o site, consulta o histórico compartilhado e envia os novos cadastros periodicamente. Os resultados atualizam a linha da medição. O SQLite continua guardando as coletas durante quedas de internet.
+
+Siga a [configuração da planilha e de cada PC](docs/google-sheets.md). A planilha abre no navegador e o site também mostra os registros recentes sincronizados.
+
 ## Firmware e documentação
 
 - [Montagem, compilação e roteiro de bancada](docs/bancada.md)
